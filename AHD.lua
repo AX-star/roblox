@@ -39,7 +39,7 @@ local Config = {
     MinLevelAfterRebirth = 430000,
     RebirthCooldown = 4.0,
     PostRebirthForm = 10000,         -- Grace
-    PostRebirthDefense = 30000,      -- Presence
+    PostRebirthDefense = 100000,      -- Presence
     StrengthDumpInterval = 2.0,
 
     -- Server Hop
