@@ -553,97 +553,160 @@ local function spamSkills(hrp, targetHrp)
 end
 
 -- =========================================================
--- Server Hop
+-- Server Hop (Hardened: Cached List + Active Retry + Native Fallback)
 -- =========================================================
-local function serverHop()
-    if State.Hopping then return end
-    State.Hopping = true
-    State.HopStartedAt = os.clock()
-    State.CurrentTarget = nil
-    State.CurrentEntry = nil
-    saveSettings()
-    queueSelfForTeleport()
-    setStatus("Server hopping...")
+State.ServerCache = State.ServerCache or {}
+State.TeleportFailed = false
+State.HopSortOrder = "Asc"
 
-    local placeId = game.PlaceId
+local function fetchServerCandidates(placeId)
+    local preferred = {}
+    local fallback = {}
     local cursor = ""
 
-    while State.Running and State.Hopping do
+    -- Fetch up to 2 pages max per refresh to avoid HTTP 429 rate limits
+    for _ = 1, 2 do
         local url = string.format(
-            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100%s",
             placeId,
+            State.HopSortOrder,
             cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
         )
 
         local ok, raw = pcall(function()
             return game:HttpGet(url)
         end)
-
-        if ok and raw then
-            local decodedOk, data = pcall(function()
-                return HttpService:JSONDecode(raw)
-            end)
-
-            if decodedOk and data and data.data then
-                local candidates = {}
-                for _, srv in ipairs(data.data) do
-                    if srv.id
-                        and not State.VisitedJobs[srv.id]
-                        and srv.playing
-                        and srv.maxPlayers
-                        and srv.playing < srv.maxPlayers
-                        and srv.playing >= Config.MinPlayerCount
-                    then
-                        table.insert(candidates, srv.id)
-                    end
-                end
-
-                if #candidates > 0 then
-                    local chosen = candidates[math.random(1, #candidates)]
-                    State.VisitedJobs[chosen] = true
-                    State.HopStartedAt = os.clock()
-                    local tpOk = pcall(function()
-                        TeleportService:TeleportToPlaceInstance(placeId, chosen, LocalPlayer)
-                    end)
-                    if tpOk then
-                        task.delay(Config.HopWatchdogSeconds, function()
-                            if State.Running and State.Hopping and (os.clock() - State.HopStartedAt >= Config.HopWatchdogSeconds - 0.5) then
-                                State.Hopping = false
-                                State.MissingSince = nil
-                                setStatus("Hop timed out — resuming farm")
-                            end
-                        end)
-                        return
-                    end
-                end
-
-                if data.nextPageCursor and data.nextPageCursor ~= "" then
-                    cursor = data.nextPageCursor
-                else
-                    State.VisitedJobs = { [game.JobId] = true }
-                    cursor = ""
-                    task.wait(3)
-                end
-            else
-                task.wait(3)
-            end
-        else
-            task.wait(3)
+        if not (ok and raw and #raw > 0) then
+            break
         end
+
+        local decOk, data = pcall(function()
+            return HttpService:JSONDecode(raw)
+        end)
+        if not (decOk and data and typeof(data.data) == "table") then
+            break
+        end
+
+        for _, srv in ipairs(data.data) do
+            if srv.id
+                and srv.id ~= game.JobId
+                and not State.VisitedJobs[srv.id]
+                and typeof(srv.playing) == "number"
+                and typeof(srv.maxPlayers) == "number"
+                and srv.playing >= (Config.MinPlayerCount or 1)
+                and srv.playing < srv.maxPlayers
+            then
+                -- Prefer servers with at least 2 free slots so they don't fill mid-teleport
+                if srv.playing <= (srv.maxPlayers - 2) then
+                    table.insert(preferred, srv.id)
+                else
+                    table.insert(fallback, srv.id)
+                end
+            end
+        end
+
+        if #preferred >= 10 or not (data.nextPageCursor and data.nextPageCursor ~= "") then
+            break
+        end
+        cursor = data.nextPageCursor
+        task.wait(0.25)
+    end
+
+    -- Flip sort order next refresh so we don't keep getting the same stale low-pop servers
+    State.HopSortOrder = (State.HopSortOrder == "Asc") and "Desc" or "Asc"
+
+    return (#preferred > 0) and preferred or fallback
+end
+
+local function waitForTeleportResult(timeoutSec)
+    local deadline = os.clock() + timeoutSec
+    while State.Running and State.Hopping and os.clock() < deadline do
+        if State.TeleportFailed then
+            return false
+        end
+        task.wait(0.2)
+    end
+    -- If we're still executing here, we never left the server
+    return false
+end
+
+local function serverHop()
+    if State.Hopping then return end
+    State.Hopping = true
+    State.HopStartedAt = os.clock()
+    State.CurrentTarget = nil
+    State.CurrentEntry = nil
+
+    if typeof(saveSettings) == "function" then saveSettings() end
+    if typeof(queueSelfForTeleport) == "function" then queueSelfForTeleport() end
+
+    local placeId = game.PlaceId
+    local maxDirectAttempts = 3
+
+    for attempt = 1, maxDirectAttempts do
+        if not (State.Running and State.Hopping) then
+            break
+        end
+
+        -- Refill cache only when empty
+        if #State.ServerCache == 0 then
+            setStatus(string.format("Fetching servers (try %d/%d)...", attempt, maxDirectAttempts))
+            State.ServerCache = fetchServerCandidates(placeId)
+            if #State.ServerCache == 0 then
+                -- Reset visited list once and retry if we exhausted all servers
+                State.VisitedJobs = { [game.JobId] = true }
+                task.wait(1.0)
+                State.ServerCache = fetchServerCandidates(placeId)
+            end
+        end
+
+        if #State.ServerCache == 0 then
+            break -- API rate-limited or empty -> go straight to native Teleport fallback
+        end
+
+        local idx = math.random(1, #State.ServerCache)
+        local chosen = table.remove(State.ServerCache, idx)
+        State.VisitedJobs[chosen] = true
+        State.TeleportFailed = false
+
+        setStatus(string.format("Hopping (%d/%d)...", attempt, maxDirectAttempts))
+        local tpOk, tpErr = pcall(function()
+            TeleportService:TeleportToPlaceInstance(placeId, chosen, LocalPlayer)
+        end)
+
+        if tpOk then
+            -- Actively wait up to 6s; wakes immediately on TeleportInitFailed
+            waitForTeleportResult(6.0)
+        else
+            warn("[AHD_Farm] TeleportToPlaceInstance error:", tpErr)
+            task.wait(1.0)
+        end
+    end
+
+    -- Fallback: native Teleport (bypasses public server list API / 429 limits)
+    if State.Running and State.Hopping then
+        State.TeleportFailed = false
+        setStatus("Direct hop stalled — using fallback Teleport...")
+        pcall(function()
+            TeleportService:Teleport(placeId, LocalPlayer)
+        end)
+        waitForTeleportResult(8.0)
+    end
+
+    -- Hard release so the script can NEVER remain stuck in Hopping state
+    if State.Running then
+        State.Hopping = false
+        State.MissingSince = nil
+        setStatus("Hop failed — resuming farm")
     end
 end
 
-table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function(player)
+table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
     if player ~= LocalPlayer or not State.Running then return end
-    State.Hopping = false
-    State.MissingSince = nil
-    setStatus("Teleport failed — retrying...")
-    task.delay(1.5, function()
-        if State.Running and Config.Enabled and Config.AutoServerHop then
-            serverHop()
-        end
-    end)
+    State.TeleportFailed = true
+    warn("[AHD_Farm] TeleportInitFailed:", tostring(result), tostring(errMsg))
 end))
+
 
 -- =========================================================
 -- UI Construction
