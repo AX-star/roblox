@@ -3,6 +3,13 @@ if not game:IsLoaded() then
     game.Loaded:Wait()
 end
 
+local AHD_PLACE_ID = 6461766546
+if AHD_PLACE_ID ~= 0 and game.PlaceId ~= AHD_PLACE_ID then
+    return
+end
+
+task.wait(3) -- Startup buffer for stable autoexec joins.
+
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -22,7 +29,6 @@ local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local SAVE_FILE = "AHD_BossFarm_Config.json"
-local SCRIPT_FILE = "AHD_BossFarm.lua"
 
 local Config = {
     Enabled = false,
@@ -185,19 +191,6 @@ local function loadSettings()
                 SelectedBosses[k] = true
             end
         end
-    end
-end
-
-local function queueSelfForTeleport()
-    local qot = queue_on_teleport
-        or (syn and syn.queue_on_teleport)
-        or (fluxus and fluxus.queue_on_teleport)
-    if typeof(qot) ~= "function" then return end
-    if typeof(isfile) ~= "function" or typeof(readfile) ~= "function" then return end
-
-    local ok, exists = pcall(isfile, SCRIPT_FILE)
-    if ok and exists then
-        pcall(qot, string.format('repeat task.wait() until game:IsLoaded(); loadstring(readfile(%q))()', SCRIPT_FILE))
     end
 end
 
@@ -630,6 +623,24 @@ local function waitForTeleportResult(timeoutSec)
     return false
 end
 
+local function prepareForTeleport()
+    -- Disconnect only runtime listeners owned by this instance. The teleport
+    -- failure listener is kept separately so it can observe this hop.
+    for _, conn in ipairs(State.Connections) do
+        if conn.Connected then
+            pcall(function() conn:Disconnect() end)
+        end
+    end
+    table.clear(State.Connections)
+
+    if UI.Gui then
+        pcall(function() UI.Gui:Destroy() end)
+        UI.Gui = nil
+    end
+end
+
+local buildUI, connectRuntimeHooks
+
 local function serverHop()
     if State.Hopping then return end
     State.Hopping = true
@@ -638,10 +649,14 @@ local function serverHop()
     State.CurrentEntry = nil
 
     if typeof(saveSettings) == "function" then saveSettings() end
-    if typeof(queueSelfForTeleport) == "function" then queueSelfForTeleport() end
 
     local placeId = game.PlaceId
     local maxDirectAttempts = 3
+
+    -- Prepare exactly once before the retry loop. Preparing inside every
+    -- attempt disconnects the runtime and adds a 0.4s stall to every retry.
+    prepareForTeleport()
+    task.wait(0.4)
 
     for attempt = 1, maxDirectAttempts do
         if not (State.Running and State.Hopping) then
@@ -670,16 +685,14 @@ local function serverHop()
         State.TeleportFailed = false
 
         setStatus(string.format("Hopping (%d/%d)...", attempt, maxDirectAttempts))
-        local tpOk, tpErr = pcall(function()
-            TeleportService:TeleportToPlaceInstance(placeId, chosen, LocalPlayer)
-        end)
+        local tpOk, tpErr = pcall(TeleportService.TeleportToPlaceInstance,
+            TeleportService, placeId, chosen, LocalPlayer)
 
         if tpOk then
             -- Actively wait up to 6s; wakes immediately on TeleportInitFailed
             waitForTeleportResult(6.0)
         else
             warn("[AHD_Farm] TeleportToPlaceInstance error:", tpErr)
-            task.wait(1.0)
         end
     end
 
@@ -693,19 +706,21 @@ local function serverHop()
         waitForTeleportResult(8.0)
     end
 
-    -- Hard release so the script can NEVER remain stuck in Hopping state
+    -- Hard release: rebuild UI and runtime hooks in-place so the farm resumes.
     if State.Running then
         State.Hopping = false
         State.MissingSince = nil
-        setStatus("Hop failed — resuming farm")
+        buildUI()
+        connectRuntimeHooks()
+        setStatus("Hop failed — resumed farm")
     end
 end
 
-table.insert(State.Connections, TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
+local teleportInitFailedConnection = TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
     if player ~= LocalPlayer or not State.Running then return end
     State.TeleportFailed = true
     warn("[AHD_Farm] TeleportInitFailed:", tostring(result), tostring(errMsg))
-end))
+end)
 
 
 -- =========================================================
@@ -740,7 +755,7 @@ local function addCorner(inst, radius)
     c.Parent = inst
 end
 
-local function buildUI()
+buildUI = function()
     local sg = Instance.new("ScreenGui")
     sg.Name = "AHD_BossFarm_UI"
     sg.ResetOnSpawn = false
@@ -1143,37 +1158,41 @@ task.spawn(function()
     end
 end)
 
--- Noclip
-table.insert(State.Connections, RunService.Stepped:Connect(function()
-    if not State.Running or not Config.Enabled then return end
-    local char = LocalPlayer.Character
-    if not char then return end
-    for _, part in ipairs(char:GetDescendants()) do
-        if part:IsA("BasePart") and part.CanCollide then
-            part.CanCollide = false
+connectRuntimeHooks = function()
+    -- Noclip
+    table.insert(State.Connections, RunService.Stepped:Connect(function()
+        if not State.Running or not Config.Enabled or State.Hopping then return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                part.CanCollide = false
+            end
         end
-    end
-end))
+    end))
 
--- Hover 10 studs below boss
-table.insert(State.Connections, RunService.Heartbeat:Connect(function()
-    if not State.Running or not Config.Enabled or State.Hopping then return end
-    local target = State.CurrentTarget
-    if not isMobAlive(target) then return end
+    -- Hover 10 studs below boss
+    table.insert(State.Connections, RunService.Heartbeat:Connect(function()
+        if not State.Running or not Config.Enabled or State.Hopping then return end
+        local target = State.CurrentTarget
+        if not isMobAlive(target) then return end
 
-    local _, hrp = getCharacterParts()
-    if not hrp then return end
+        local _, hrp = getCharacterParts()
+        if not hrp then return end
 
-    local bossHrp = target:FindFirstChild("HumanoidRootPart")
-    if not bossHrp then return end
+        local bossHrp = target:FindFirstChild("HumanoidRootPart")
+        if not bossHrp then return end
 
-    local targetPos = bossHrp.Position
-    local hoverPos = targetPos - Vector3.new(0, Config.HoverDistance, 0)
+        local targetPos = bossHrp.Position
+        local hoverPos = targetPos - Vector3.new(0, Config.HoverDistance, 0)
 
-    hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.AssemblyAngularVelocity = Vector3.zero
-    hrp.CFrame = CFrame.lookAt(hoverPos, targetPos)
-end))
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = CFrame.lookAt(hoverPos, targetPos)
+    end))
+end
+
+connectRuntimeHooks()
 
 -- Main farm loop (Rebirth ONLY happens after all selected bosses are cleared)
 task.spawn(function()
@@ -1287,6 +1306,9 @@ _G.AHD_Farm = {
         State.CurrentTarget = nil
         State.CurrentEntry = nil
         Config.Enabled = false
+        if teleportInitFailedConnection and teleportInitFailedConnection.Connected then
+            teleportInitFailedConnection:Disconnect()
+        end
         for _, conn in ipairs(State.Connections) do
             if conn.Connected then
                 conn:Disconnect()
