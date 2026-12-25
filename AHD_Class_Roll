@@ -1,0 +1,663 @@
+-- Clean up any previous roller instance (separate from _G.AHD_Farm)
+if _G.AHD_Roller and _G.AHD_Roller.Stop then
+    _G.AHD_Roller.Stop()
+end
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Net = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Net")
+local SpinRemote = Net:WaitForChild("RF/SpinClass")
+
+local Config = {
+    Rolling = false,
+    Pool = "Ascendant",      -- Captured from RF/SpinClass("Ascendant")
+    RollDelay = 0,           -- 0 = as fast as the server responds; increase (e.g. 0.05) if rate-limited
+    MaxConsecutiveFails = 8,
+}
+
+local SelectedTargets = {
+    ["voidspeed"] = "Voidspeed",
+}
+
+local State = {
+    Alive = true,
+    RollCount = 0,
+    StartTime = 0,
+    LastClass = "--",
+    LastRawReturn = "",
+    Connections = {},
+}
+
+local UI = {
+    Gui = nil,
+    StatusLabel = nil,
+    StatsLabel = nil,
+    StartBtn = nil,
+    Scroll = nil,
+    SearchBox = nil,
+    KnownClasses = {},
+}
+
+-- =========================================================
+-- Game State Readers
+-- =========================================================
+local function trim(s)
+    return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function normalize(s)
+    return string.lower(trim(s))
+end
+
+local function getCurrentClassLabel()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local gameGui = pg:FindFirstChild("GameGui")
+    local menu = gameGui and gameGui:FindFirstChild("MenuContainer")
+    local classMenu = menu and menu:FindFirstChild("ClassMenu")
+    local outer = classMenu and classMenu:FindFirstChild("OuterContainer")
+    local lbl = outer and outer:FindFirstChild("ClassLabel")
+    if lbl and lbl:IsA("TextLabel") and #lbl.Text > 0 then
+        return trim(lbl.Text)
+    end
+    return nil
+end
+
+-- Dynamically pull class names from the game's AutoSpinMenu / ClassListMenu
+local function discoverClasses()
+    local found = {}
+    local ignored = {
+        [""] = true, ["none"] = true, ["locked"] = true, ["button"] = true,
+        ["textlabel"] = true, ["label"] = true, ["class"] = true,
+        ["auto spin"] = true, ["class chances"] = true,
+    }
+
+    local function addName(raw)
+        local clean = trim(raw)
+        local key = string.lower(clean)
+        if #clean > 0 and #clean <= 40 and not ignored[key] and not string.find(clean, "%%") then
+            found[key] = clean
+        end
+    end
+
+    -- Guaranteed defaults
+    addName("Voidspeed")
+    addName("Rose")
+    addName("Limitless")
+
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local menu = pg and pg:FindFirstChild("GameGui") and pg.GameGui:FindFirstChild("MenuContainer")
+    if menu then
+        local sources = {
+            menu:FindFirstChild("AutoSpinMenu"),
+            menu:FindFirstChild("ClassListMenu"),
+            menu:FindFirstChild("ClassBuilderMenu"),
+        }
+        for _, root in ipairs(sources) do
+            if root then
+                for _, inst in ipairs(root:GetDescendants()) do
+                    if (inst:IsA("TextButton") and inst.Name == "BuilderButton")
+                        or (inst:IsA("TextLabel") and inst.Parent and inst.Parent.Name == "ClassFrame")
+                    then
+                        addName(inst.Text)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Include any user-added custom targets
+    for k, display in pairs(SelectedTargets) do
+        found[k] = display
+    end
+
+    local list = {}
+    for _, display in pairs(found) do
+        table.insert(list, display)
+    end
+    table.sort(list, function(a, b) return string.lower(a) < string.lower(b) end)
+    return list
+end
+
+-- Extract rolled class name from RF/SpinClass return values
+local function extractRolledClass(...)
+    local args = table.pack(...)
+    local preferredKeys = { "Class", "class", "ClassName", "Name", "name", "Result", "result", "Rolled", "rolled" }
+
+    for i = 1, args.n do
+        local v = args[i]
+        if typeof(v) == "string" and #trim(v) > 0 then
+            return trim(v)
+        elseif typeof(v) == "table" then
+            for _, key in ipairs(preferredKeys) do
+                if typeof(v[key]) == "string" and #trim(v[key]) > 0 then
+                    return trim(v[key])
+                end
+            end
+            for _, item in pairs(v) do
+                if typeof(item) == "string" and #trim(item) > 0 then
+                    return trim(item)
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function hasSelectedTarget()
+    for _ in pairs(SelectedTargets) do
+        return true
+    end
+    return false
+end
+
+local function isTargetMatch(className)
+    if not className or #className == 0 then return false end
+    return SelectedTargets[normalize(className)] ~= nil
+end
+
+-- =========================================================
+-- UI Construction
+-- =========================================================
+local function getGuiParent()
+    if typeof(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local ok, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok and core then return core end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local Colors = {
+    Bg = Color3.fromRGB(20, 22, 28),
+    Panel = Color3.fromRGB(28, 31, 40),
+    Row = Color3.fromRGB(34, 38, 49),
+    RowSelected = Color3.fromRGB(38, 92, 62),
+    Accent = Color3.fromRGB(82, 114, 245),
+    Success = Color3.fromRGB(46, 158, 94),
+    Off = Color3.fromRGB(58, 62, 74),
+    Danger = Color3.fromRGB(178, 56, 62),
+    Text = Color3.fromRGB(238, 240, 246),
+    Muted = Color3.fromRGB(148, 154, 170),
+}
+
+local function addCorner(inst, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 6)
+    c.Parent = inst
+end
+
+local function setStatus(text, color)
+    if UI.StatusLabel then
+        UI.StatusLabel.Text = text
+        UI.StatusLabel.TextColor3 = color or Colors.Muted
+    end
+end
+
+local function updateStatsBar()
+    if not UI.StatsLabel then return end
+    local elapsed = (State.StartTime > 0) and math.max(0.1, os.clock() - State.StartTime) or 0
+    local rate = (elapsed > 0 and State.RollCount > 0) and (State.RollCount / elapsed) or 0
+    UI.StatsLabel.Text = string.format("Current: %s | Rolls: %d (%.1f/s)", State.LastClass, State.RollCount, rate)
+end
+
+local function syncStartButton()
+    if not UI.StartBtn then return end
+    UI.StartBtn.BackgroundColor3 = Config.Rolling and Colors.Danger or Colors.Accent
+    UI.StartBtn.Text = Config.Rolling and "STOP ROLLING" or "START FAST ROLL"
+end
+
+local function renderClassList(filterText)
+    if not UI.Scroll then return end
+    for _, child in ipairs(UI.Scroll:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    local filter = normalize(filterText or "")
+    local order = 0
+
+    for _, className in ipairs(UI.KnownClasses) do
+        local key = normalize(className)
+        if filter == "" or string.find(key, filter, 1, true) then
+            order += 1
+            local row = Instance.new("TextButton")
+            row.Name = key
+            row.LayoutOrder = order
+            row.Size = UDim2.new(1, -6, 0, 26)
+            row.BackgroundColor3 = SelectedTargets[key] and Colors.RowSelected or Colors.Row
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.Parent = UI.Scroll
+            addCorner(row, 5)
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -16, 1, 0)
+            lbl.Position = UDim2.new(0, 8, 0, 0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = className
+            lbl.TextColor3 = Colors.Text
+            lbl.Font = Enum.Font.GothamSemibold
+            lbl.TextSize = 12
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Parent = row
+
+            row.MouseButton1Click:Connect(function()
+                if SelectedTargets[key] then
+                    SelectedTargets[key] = nil
+                    row.BackgroundColor3 = Colors.Row
+                else
+                    SelectedTargets[key] = className
+                    row.BackgroundColor3 = Colors.RowSelected
+                end
+            end)
+        end
+    end
+end
+
+local function buildUI()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "AHD_ClassRoller_UI"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = getGuiParent()
+    UI.Gui = sg
+
+    -- Positioned on right side so it doesn't overlap the Boss Farm UI
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.new(0, 310, 0, 420)
+    main.Position = UDim2.new(1, -334, 0.5, -210)
+    main.BackgroundColor3 = Colors.Bg
+    main.BorderSizePixel = 0
+    main.Parent = sg
+    addCorner(main, 8)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(50, 56, 72)
+    stroke.Thickness = 1
+    stroke.Parent = main
+
+    -- Header
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 34)
+    header.BackgroundColor3 = Colors.Panel
+    header.BorderSizePixel = 0
+    header.Parent = main
+    addCorner(header, 8)
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -72, 1, 0)
+    title.Position = UDim2.new(0, 12, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "AHD Fast Class Roller"
+    title.TextColor3 = Colors.Text
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.new(0, 26, 0, 22)
+    minBtn.Position = UDim2.new(1, -60, 0.5, -11)
+    minBtn.BackgroundColor3 = Colors.Off
+    minBtn.Text = "-"
+    minBtn.TextColor3 = Colors.Text
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 14
+    minBtn.Parent = header
+    addCorner(minBtn, 4)
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 26, 0, 22)
+    closeBtn.Position = UDim2.new(1, -30, 0.5, -11)
+    closeBtn.BackgroundColor3 = Colors.Danger
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Colors.Text
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 12
+    closeBtn.Parent = header
+    addCorner(closeBtn, 4)
+
+    -- Dragging
+    local dragging, dragStart, startPos = false, nil, nil
+    table.insert(State.Connections, header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end))
+    table.insert(State.Connections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+    table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end))
+
+    local body = Instance.new("Frame")
+    body.Size = UDim2.new(1, -16, 1, -42)
+    body.Position = UDim2.new(0, 8, 0, 38)
+    body.BackgroundTransparency = 1
+    body.Parent = main
+
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        body.Visible = not minimized
+        main.Size = minimized and UDim2.new(0, 310, 0, 34) or UDim2.new(0, 310, 0, 420)
+        minBtn.Text = minimized and "+" or "-"
+    end)
+
+    closeBtn.MouseButton1Click:Connect(function()
+        if _G.AHD_Roller and _G.AHD_Roller.Stop then
+            _G.AHD_Roller.Stop()
+        end
+    end)
+
+    -- Control Row: Start/Stop + Pool toggle
+    local ctrlRow = Instance.new("Frame")
+    ctrlRow.Size = UDim2.new(1, 0, 0, 28)
+    ctrlRow.BackgroundTransparency = 1
+    ctrlRow.Parent = body
+
+    local startBtn = Instance.new("TextButton")
+    startBtn.Size = UDim2.new(0.62, -3, 1, 0)
+    startBtn.BackgroundColor3 = Colors.Accent
+    startBtn.TextColor3 = Colors.Text
+    startBtn.Font = Enum.Font.GothamBold
+    startBtn.TextSize = 12
+    startBtn.Text = "START FAST ROLL"
+    startBtn.Parent = ctrlRow
+    addCorner(startBtn, 5)
+    UI.StartBtn = startBtn
+
+    local poolBtn = Instance.new("TextButton")
+    poolBtn.Size = UDim2.new(0.38, -3, 1, 0)
+    poolBtn.Position = UDim2.new(0.62, 3, 0, 0)
+    poolBtn.BackgroundColor3 = Colors.Panel
+    poolBtn.TextColor3 = Colors.Text
+    poolBtn.Font = Enum.Font.GothamSemibold
+    poolBtn.TextSize = 11
+    poolBtn.Text = "Pool: " .. Config.Pool
+    poolBtn.Parent = ctrlRow
+    addCorner(poolBtn, 5)
+
+    poolBtn.MouseButton1Click:Connect(function()
+        Config.Pool = (Config.Pool == "Ascendant") and "Normal" or "Ascendant"
+        poolBtn.Text = "Pool: " .. Config.Pool
+    end)
+
+    -- Live Stats Bar
+    local stats = Instance.new("TextLabel")
+    stats.Size = UDim2.new(1, 0, 0, 20)
+    stats.Position = UDim2.new(0, 0, 0, 34)
+    stats.BackgroundColor3 = Colors.Panel
+    stats.TextColor3 = Colors.Text
+    stats.Font = Enum.Font.GothamMedium
+    stats.TextSize = 11
+    stats.Text = "Current: " .. (getCurrentClassLabel() or "--") .. " | Rolls: 0"
+    stats.TextTruncate = Enum.TextTruncate.AtEnd
+    stats.Parent = body
+    addCorner(stats, 4)
+    UI.StatsLabel = stats
+
+    -- Status Bar
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, 0, 0, 22)
+    status.Position = UDim2.new(0, 0, 0, 58)
+    status.BackgroundColor3 = Colors.Panel
+    status.TextColor3 = Colors.Muted
+    status.Font = Enum.Font.Gotham
+    status.TextSize = 11
+    status.Text = "Select target(s) below and press START"
+    status.TextTruncate = Enum.TextTruncate.AtEnd
+    status.Parent = body
+    addCorner(status, 4)
+    UI.StatusLabel = status
+
+    -- Search / Custom Target Input Row
+    local inputRow = Instance.new("Frame")
+    inputRow.Size = UDim2.new(1, 0, 0, 26)
+    inputRow.Position = UDim2.new(0, 0, 0, 86)
+    inputRow.BackgroundTransparency = 1
+    inputRow.Parent = body
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(0.76, -3, 1, 0)
+    box.BackgroundColor3 = Colors.Panel
+    box.TextColor3 = Colors.Text
+    box.PlaceholderColor3 = Colors.Muted
+    box.PlaceholderText = "Filter or type custom class..."
+    box.Text = ""
+    box.ClearTextOnFocus = false
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 11
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.Parent = inputRow
+    addCorner(box, 5)
+    UI.SearchBox = box
+
+    local boxPad = Instance.new("UIPadding")
+    boxPad.PaddingLeft = UDim.new(0, 8)
+    boxPad.Parent = box
+
+    local addBtn = Instance.new("TextButton")
+    addBtn.Size = UDim2.new(0.24, -3, 1, 0)
+    addBtn.Position = UDim2.new(0.76, 3, 0, 0)
+    addBtn.BackgroundColor3 = Colors.Accent
+    addBtn.TextColor3 = Colors.Text
+    addBtn.Font = Enum.Font.GothamBold
+    addBtn.TextSize = 11
+    addBtn.Text = "Add"
+    addBtn.Parent = inputRow
+    addCorner(addBtn, 5)
+
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        renderClassList(box.Text)
+    end)
+
+    addBtn.MouseButton1Click:Connect(function()
+        local custom = trim(box.Text)
+        if #custom == 0 then return end
+        local key = normalize(custom)
+        SelectedTargets[key] = custom
+        UI.KnownClasses = discoverClasses()
+        box.Text = ""
+        renderClassList("")
+        setStatus("Added target: " .. custom, Colors.Text)
+    end)
+
+    -- Utility Row
+    local utilRow = Instance.new("Frame")
+    utilRow.Size = UDim2.new(1, 0, 0, 22)
+    utilRow.Position = UDim2.new(0, 0, 0, 118)
+    utilRow.BackgroundTransparency = 1
+    utilRow.Parent = body
+
+    local refreshBtn = Instance.new("TextButton")
+    refreshBtn.Size = UDim2.new(0.5, -3, 1, 0)
+    refreshBtn.BackgroundColor3 = Colors.Panel
+    refreshBtn.TextColor3 = Colors.Text
+    refreshBtn.Font = Enum.Font.Gotham
+    refreshBtn.TextSize = 11
+    refreshBtn.Text = "Refresh Classes"
+    refreshBtn.Parent = utilRow
+    addCorner(refreshBtn, 4)
+
+    local clearBtn = Instance.new("TextButton")
+    clearBtn.Size = UDim2.new(0.5, -3, 1, 0)
+    clearBtn.Position = UDim2.new(0.5, 3, 0, 0)
+    clearBtn.BackgroundColor3 = Colors.Panel
+    clearBtn.TextColor3 = Colors.Text
+    clearBtn.Font = Enum.Font.Gotham
+    clearBtn.TextSize = 11
+    clearBtn.Text = "Clear Targets"
+    clearBtn.Parent = utilRow
+    addCorner(clearBtn, 4)
+
+    refreshBtn.MouseButton1Click:Connect(function()
+        UI.KnownClasses = discoverClasses()
+        renderClassList(box.Text)
+        setStatus("Refreshed " .. #UI.KnownClasses .. " classes", Colors.Muted)
+    end)
+
+    clearBtn.MouseButton1Click:Connect(function()
+        table.clear(SelectedTargets)
+        renderClassList(box.Text)
+        setStatus("Targets cleared", Colors.Muted)
+    end)
+
+    -- Target Class List
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, 0, 1, -146)
+    scroll.Position = UDim2.new(0, 0, 0, 146)
+    scroll.BackgroundColor3 = Colors.Panel
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 5
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = body
+    addCorner(scroll, 6)
+    UI.Scroll = scroll
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = scroll
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 6)
+    pad.PaddingBottom = UDim.new(0, 6)
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.Parent = scroll
+
+    -- Start/Stop handler
+    startBtn.MouseButton1Click:Connect(function()
+        if Config.Rolling then
+            Config.Rolling = false
+            syncStartButton()
+            setStatus("Stopped after " .. State.RollCount .. " rolls", Colors.Muted)
+            return
+        end
+
+        if not hasSelectedTarget() then
+            setStatus("Select at least one target class first", Colors.Danger)
+            return
+        end
+
+        local existing = getCurrentClassLabel()
+        if existing and isTargetMatch(existing) then
+            State.LastClass = existing
+            updateStatsBar()
+            setStatus("Already on target: " .. existing, Colors.Success)
+            return
+        end
+
+        State.RollCount = 0
+        State.StartTime = os.clock()
+        Config.Rolling = true
+        syncStartButton()
+        setStatus("Fast rolling (" .. Config.Pool .. ")...", Colors.Text)
+    end)
+
+    UI.KnownClasses = discoverClasses()
+    State.LastClass = getCurrentClassLabel() or "--"
+    renderClassList("")
+    updateStatsBar()
+end
+
+buildUI()
+
+-- =========================================================
+-- Fast Roll Loop (Sequential InvokeServer — zero animation delay)
+-- =========================================================
+task.spawn(function()
+    local consecutiveFails = 0
+
+    while State.Alive do
+        if Config.Rolling then
+            local ok, r1, r2, r3 = pcall(function()
+                return SpinRemote:InvokeServer(Config.Pool)
+            end)
+
+            if not ok then
+                consecutiveFails += 1
+                setStatus("Invoke error: " .. tostring(r1), Colors.Danger)
+                if consecutiveFails >= Config.MaxConsecutiveFails then
+                    Config.Rolling = false
+                    syncStartButton()
+                    setStatus("Stopped: too many remote errors", Colors.Danger)
+                else
+                    task.wait(0.25)
+                end
+            else
+                local rolled = extractRolledClass(r1, r2, r3)
+                local labelClass = getCurrentClassLabel()
+                local detected = rolled or labelClass
+
+                if r1 == false or (rolled == nil and labelClass == nil) then
+                    consecutiveFails += 1
+                    if consecutiveFails >= Config.MaxConsecutiveFails then
+                        Config.Rolling = false
+                        syncStartButton()
+                        setStatus("Stopped (out of spins or pool rejected)", Colors.Danger)
+                    else
+                        task.wait(0.2)
+                    end
+                else
+                    consecutiveFails = 0
+                    State.RollCount += 1
+                    State.LastClass = detected or "--"
+                    updateStatsBar()
+
+                    -- Check both remote return and GUI label so we never miss a hit
+                    if isTargetMatch(rolled) or isTargetMatch(labelClass) then
+                        local hitName = isTargetMatch(rolled) and rolled or labelClass
+                        Config.Rolling = false
+                        syncStartButton()
+                        setStatus(string.format("HIT: %s in %d rolls!", hitName, State.RollCount), Colors.Success)
+                    elseif Config.RollDelay > 0 then
+                        task.wait(Config.RollDelay)
+                    end
+                end
+            end
+        else
+            task.wait(0.15)
+        end
+    end
+end)
+
+_G.AHD_Roller = {
+    Config = Config,
+    Targets = SelectedTargets,
+    Stop = function()
+        State.Alive = false
+        Config.Rolling = false
+        for _, conn in ipairs(State.Connections) do
+            if conn.Connected then
+                conn:Disconnect()
+            end
+        end
+        table.clear(State.Connections)
+        if UI.Gui then
+            UI.Gui:Destroy()
+            UI.Gui = nil
+        end
+    end,
+}
