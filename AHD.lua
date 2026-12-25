@@ -31,12 +31,11 @@ local Config = {
     AutoServerHop = true,
     AutoRebirth = true,
     AutoStats = true,
-    AutoPresents = true,
 
     -- Class profile: "Voidspeed" or "Rose"
     ClassProfile = "Voidspeed",
 
-    -- Quests (verified from dump)
+    -- Quests
     EarthQuestAction = "GetQuest",
     SkyQuestAction = "GetAscendantQuest",
     SkyYThreshold = 5000,
@@ -47,7 +46,7 @@ local Config = {
     SkillDelay = 0.12,
     AwakenRetryCooldown = 3.0,
 
-    -- Rebirth & Stats (Authority = Strength, Presence = Defense, Grace = Form)
+    -- Rebirth & Stats (runs ONLY after all selected bosses are cleared)
     MinLevelAfterRebirth = 430000,
     RebirthCooldown = 4.0,
     PostRebirthForm = 10000,         -- Grace
@@ -60,7 +59,7 @@ local Config = {
     MinPlayerCount = 1,
 }
 
--- Boss tables ordered from highest quest -> lowest quest (later quests > earlier quests)
+-- Boss tables ordered highest quest -> lowest quest
 local BossCatalog = {
     Earth = {
         { QuestId = 33, Label = "Shinigami",            Spawns = { "Shinigami" } },
@@ -146,7 +145,6 @@ local function saveSettings()
         AutoServerHop = Config.AutoServerHop,
         AutoRebirth = Config.AutoRebirth,
         AutoStats = Config.AutoStats,
-        AutoPresents = Config.AutoPresents,
         ClassProfile = Config.ClassProfile,
         ActiveTab = UI.ActiveTab,
         SelectedBosses = SelectedBosses,
@@ -174,7 +172,6 @@ local function loadSettings()
     if typeof(data.AutoServerHop) == "boolean" then Config.AutoServerHop = data.AutoServerHop end
     if typeof(data.AutoRebirth) == "boolean" then Config.AutoRebirth = data.AutoRebirth end
     if typeof(data.AutoStats) == "boolean" then Config.AutoStats = data.AutoStats end
-    if typeof(data.AutoPresents) == "boolean" then Config.AutoPresents = data.AutoPresents end
     if data.ClassProfile == "Voidspeed" or data.ClassProfile == "Rose" then
         Config.ClassProfile = data.ClassProfile
     end
@@ -206,7 +203,6 @@ end
 
 loadSettings()
 
--- Wait for initial player data on fresh server load (max 15s)
 do
     local deadline = os.clock() + 15
     while LocalPlayer:GetAttribute("DataLoaded") ~= true and os.clock() < deadline do
@@ -214,7 +210,6 @@ do
     end
 end
 
--- Wired remotes from dumps
 local Net = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Net")
 local Remotes = {
     Quest = Net:WaitForChild("RE/Quest"),
@@ -225,7 +220,6 @@ local Remotes = {
     Rebirth = Net:WaitForChild("RE/AscendantRebirth"),
 }
 
--- Direct-remote class skill rotations (F prioritized first on Voidspeed; C skipped due to server lock)
 local ClassSkills = {
     Voidspeed = {
         AwakenRemoteArg = "VoidspeedAttack6",
@@ -260,7 +254,6 @@ local State = {
     SkillIndex = 1,
     PunchLeft = true,
     VisitedJobs = { [game.JobId] = true },
-    OpenedPrompts = setmetatable({}, { __mode = "k" }),
     Connections = {},
     StatusText = Config.Enabled and "Loaded saved config — farming..." or "Idle — select bosses and toggle Farm ON",
 }
@@ -359,13 +352,14 @@ local function allocatePostRebirthStats()
     if not Config.AutoStats then return end
     setStatus("Allocating post-rebirth stats (10k Form, 100k Def, rest Str)...")
     Remotes.UpgradeStat:FireServer("Grace", Config.PostRebirthForm)
-    task.wait(0.12)
+    task.wait(0.15)
     Remotes.UpgradeStat:FireServer("Presence", Config.PostRebirthDefense)
-    task.wait(0.12)
+    task.wait(0.15)
     dumpAllStrength()
 end
 
-local function checkAutoRebirth()
+-- Runs ONLY in the post-boss window (before server hop) so you never fight at 100 HP
+local function runPostBossRebirthWindow()
     if not Config.AutoRebirth then return false end
     local now = os.clock()
     if now - State.LastRebirthAttempt < Config.RebirthCooldown then return false end
@@ -373,16 +367,28 @@ local function checkAutoRebirth()
     local curLvl, reqLvl = readLevelProgress()
     if not curLvl or not reqLvl or reqLvl <= 0 then return false end
 
-    if (curLvl - reqLvl) >= Config.MinLevelAfterRebirth then
-        State.LastRebirthAttempt = now
-        setStatus(string.format("Rebirthing (Lvl %d -> %d)...", curLvl, curLvl - reqLvl))
-        Remotes.Rebirth:FireServer()
-        task.wait(0.6)
-        allocatePostRebirthStats()
-        return true
+    if (curLvl - reqLvl) < Config.MinLevelAfterRebirth then
+        return false
     end
 
-    return false
+    State.LastRebirthAttempt = now
+    setStatus(string.format("Post-boss rebirth (Lvl %d -> %d)...", curLvl, curLvl - reqLvl))
+    Remotes.Rebirth:FireServer()
+    task.wait(0.7)
+    allocatePostRebirthStats()
+    task.wait(0.25)
+
+    -- If NOT server hopping, reset once so we respawn at 100% MaxHealth before next boss spawns
+    if not Config.AutoServerHop then
+        local _, _, hum = getCharacterParts()
+        if hum and hum.Health < hum.MaxHealth * 0.6 then
+            setStatus("Resetting character to restore full HP...")
+            hum.Health = 0
+            task.wait(1.5)
+        end
+    end
+
+    return true
 end
 
 local function maintainStats()
@@ -534,7 +540,6 @@ local function spamSkills(hrp, targetHrp)
     State.SkillIndex = (State.SkillIndex % #profile.Skills) + 1
 
     if skill.ArgType == "line" then
-        -- Two horizontal points at boss Y-level passing straight through target hitbox
         local p1 = targetPos - Vector3.new(6, 0, 0)
         local p2 = targetPos + Vector3.new(6, 0, 0)
         Remotes.Combat:FireServer(skill.Name, p1, p2)
@@ -545,119 +550,6 @@ local function spamSkills(hrp, targetHrp)
     else
         Remotes.Combat:FireServer(skill.Name, targetPos)
     end
-end
-
--- =========================================================
--- Auto Presents (Runs after all selected bosses are cleared)
--- =========================================================
-local function getPromptPosition(prompt)
-    local p = prompt.Parent
-    if not p then return nil end
-    if p:IsA("BasePart") then
-        return p.Position
-    elseif p:IsA("Attachment") then
-        return p.WorldPosition
-    elseif p:IsA("Model") then
-        if p.PrimaryPart then return p.PrimaryPart.Position end
-        local part = p:FindFirstChildWhichIsA("BasePart", true)
-        if part then return part.Position end
-    end
-    return nil
-end
-
-local function isLikelyPresentPrompt(prompt)
-    if not (prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent) then
-        return false
-    end
-    if State.OpenedPrompts[prompt] then
-        return false
-    end
-    -- Presents in AHD use a hold-duration ProximityPrompt
-    if prompt.HoldDuration <= 0 then
-        return false
-    end
-
-    -- Exclude NPCs, shops, spawns, and player characters
-    local staticHum = workspace:FindFirstChild("StaticHumanoids")
-    local shops = workspace:FindFirstChild("ClothingShops")
-    local spawns = getSpawnsFolder()
-    if (staticHum and prompt:IsDescendantOf(staticHum))
-        or (shops and prompt:IsDescendantOf(shops))
-        or (spawns and prompt:IsDescendantOf(spawns))
-    then
-        return false
-    end
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr.Character and prompt:IsDescendantOf(plr.Character) then
-            return false
-        end
-    end
-
-    local textBlob = string.lower(
-        (prompt.ActionText or "") .. " " ..
-        (prompt.ObjectText or "") .. " " ..
-        prompt:GetFullName()
-    )
-    local excluded = { "quest", "shop", "blacksmith", "class", "jajanken", "cloth", "santa" }
-    for _, kw in ipairs(excluded) do
-        if string.find(textBlob, kw, 1, true) then
-            return false
-        end
-    end
-
-    return getPromptPosition(prompt) ~= nil
-end
-
-local function findPresentPrompts()
-    local list = {}
-    for _, desc in ipairs(workspace:GetDescendants()) do
-        if desc:IsA("ProximityPrompt") and isLikelyPresentPrompt(desc) then
-            table.insert(list, desc)
-        end
-    end
-    return list
-end
-
-local function collectAllPresents()
-    if not Config.AutoPresents then return 0 end
-
-    local prompts = findPresentPrompts()
-    if #prompts == 0 then return 0 end
-
-    local opened = 0
-    for i, prompt in ipairs(prompts) do
-        if not (State.Running and Config.Enabled and not State.Hopping) then
-            break
-        end
-        if prompt.Parent and prompt.Enabled then
-            local pos = getPromptPosition(prompt)
-            local _, hrp = getCharacterParts()
-            if pos and hrp then
-                setStatus(string.format("Opening present %d/%d...", i, #prompts))
-
-                -- Teleport directly to the present and stabilize velocity
-                hrp.AssemblyLinearVelocity = Vector3.zero
-                hrp.AssemblyAngularVelocity = Vector3.zero
-                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
-                task.wait(0.18)
-
-                if prompt.Parent and prompt.Enabled then
-                    if typeof(fireproximityprompt) == "function" then
-                        pcall(fireproximityprompt, prompt)
-                        task.wait(math.min(prompt.HoldDuration + 0.25, 2.0))
-                    else
-                        pcall(function() prompt:InputHoldBegin() end)
-                        task.wait(prompt.HoldDuration + 0.2)
-                        pcall(function() prompt:InputHoldEnd() end)
-                    end
-                    opened += 1
-                end
-                State.OpenedPrompts[prompt] = true
-            end
-        end
-    end
-
-    return opened
 end
 
 -- =========================================================
@@ -956,21 +848,18 @@ local function buildUI()
         State.MissingSince = nil
     end)
 
-    -- Toggle Row 2: Reb>430k / Stats / Presents
+    -- Toggle Row 2: Reb>430k (Post-Boss) / Stats
     local toggleRow2 = Instance.new("Frame")
     toggleRow2.Size = UDim2.new(1, 0, 0, 26)
     toggleRow2.Position = UDim2.new(0, 0, 0, 30)
     toggleRow2.BackgroundTransparency = 1
     toggleRow2.Parent = body
 
-    makeToggle(toggleRow2, "Reb>430k", 0, 0.34, Config.AutoRebirth, function(v)
+    makeToggle(toggleRow2, "Reb>430k (Post)", 0, 0.5, Config.AutoRebirth, function(v)
         Config.AutoRebirth = v
     end)
-    makeToggle(toggleRow2, "Stats", 0.34, 0.33, Config.AutoStats, function(v)
+    makeToggle(toggleRow2, "Auto Stats", 0.5, 0.5, Config.AutoStats, function(v)
         Config.AutoStats = v
-    end)
-    makeToggle(toggleRow2, "Presents", 0.67, 0.33, Config.AutoPresents, function(v)
-        Config.AutoPresents = v
     end)
 
     -- Live Info Bar
@@ -1203,7 +1092,7 @@ table.insert(State.Connections, RunService.Stepped:Connect(function()
     end
 end))
 
--- World-space hover 10 studs directly below the active boss
+-- Hover 10 studs below boss
 table.insert(State.Connections, RunService.Heartbeat:Connect(function()
     if not State.Running or not Config.Enabled or State.Hopping then return end
     local target = State.CurrentTarget
@@ -1223,7 +1112,7 @@ table.insert(State.Connections, RunService.Heartbeat:Connect(function()
     hrp.CFrame = CFrame.lookAt(hoverPos, targetPos)
 end))
 
--- Main hardened farm loop
+-- Main farm loop (Rebirth ONLY happens after all selected bosses are cleared)
 task.spawn(function()
     while State.Running do
         local ok, err = pcall(function()
@@ -1234,7 +1123,6 @@ task.spawn(function()
                 return
             end
 
-            checkAutoRebirth()
             maintainStats()
 
             if not hasAnySelectedBoss() then
@@ -1291,29 +1179,23 @@ task.spawn(function()
 
                 State.CurrentTarget = nil
                 State.CurrentEntry = nil
-
-                checkAutoRebirth()
                 maintainStats()
             else
                 State.CurrentTarget = nil
                 State.CurrentEntry = nil
 
-                -- Collect any spawned presents after selected bosses are cleared
-                local opened = collectAllPresents()
-                if opened > 0 then
-                    State.MissingSince = nil
-                    return
-                end
+                -- Safe Rebirth Window: all selected bosses are dead
+                runPostBossRebirthWindow()
 
                 if Config.AutoServerHop then
                     State.MissingSince = State.MissingSince or os.clock()
                     local remaining = math.max(0, math.ceil(Config.HopAfterMissingSeconds - (os.clock() - State.MissingSince)))
-                    setStatus(string.format("Bosses & presents clear — hopping in %ds", remaining))
+                    setStatus(string.format("All bosses clear — hopping in %ds", remaining))
                     if os.clock() - State.MissingSince >= Config.HopAfterMissingSeconds then
                         serverHop()
                     end
                 else
-                    setStatus("Waiting for selected bosses / presents...")
+                    setStatus("Waiting for selected bosses...")
                 end
                 task.wait(0.35)
             end
@@ -1334,7 +1216,6 @@ _G.AHD_Farm = {
     Config = Config,
     SelectedBosses = SelectedBosses,
     Save = saveSettings,
-    CollectPresents = collectAllPresents,
     ServerHop = serverHop,
     Stop = function()
         saveSettings()
