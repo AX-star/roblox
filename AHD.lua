@@ -1,19 +1,28 @@
+-- Wait for client & player data after server hops / autoexec
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait(0.1)
+    LocalPlayer = Players.LocalPlayer
+end
+
 -- Clean up any previous instance
 if _G.AHD_Farm and _G.AHD_Farm.Stop then
     _G.AHD_Farm.Stop()
 end
 
-local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local LocalPlayer = Players.LocalPlayer
-
 local SAVE_FILE = "AHD_BossFarm_Config.json"
-local SCRIPT_FILE = "AHD_BossFarm.lua" -- Optional: save this script under this name in workspace to auto-requeue without autoexec
+local SCRIPT_FILE = "AHD_BossFarm.lua"
 
 local Config = {
     Enabled = false,
@@ -22,28 +31,31 @@ local Config = {
     AutoServerHop = true,
     AutoRebirth = true,
     AutoStats = true,
+    AutoPresents = true,
+
+    -- Class profile: "Voidspeed" or "Rose"
+    ClassProfile = "Voidspeed",
 
     -- Quests (verified from dump)
     EarthQuestAction = "GetQuest",
     SkyQuestAction = "GetAscendantQuest",
-    SkyYThreshold = 5000,            -- Sky Island ~14k, Earth ~836
+    SkyYThreshold = 5000,
 
     -- Hover & Combat
     HoverDistance = 10,
     AttackDelay = 0.08,
     SkillDelay = 0.12,
-    AwakenSkill = "RoseAttack6",
     AwakenRetryCooldown = 3.0,
 
     -- Rebirth & Stats (Authority = Strength, Presence = Defense, Grace = Form)
     MinLevelAfterRebirth = 430000,
     RebirthCooldown = 4.0,
     PostRebirthForm = 10000,         -- Grace
-    PostRebirthDefense = 100000,      -- Presence
+    PostRebirthDefense = 100000,     -- Presence
     StrengthDumpInterval = 2.0,
 
     -- Server Hop
-    HopAfterMissingSeconds = 8,
+    HopAfterMissingSeconds = 3,
     HopWatchdogSeconds = 12,
     MinPlayerCount = 1,
 }
@@ -108,7 +120,6 @@ for realm, list in pairs(BossCatalog) do
     end
 end
 
--- Master execution order: highest QuestId first (later quests > earlier quests)
 table.sort(AllBossEntries, function(a, b)
     if a.QuestId ~= b.QuestId then
         return a.QuestId > b.QuestId
@@ -125,7 +136,7 @@ local UI = {
 }
 
 -- =========================================================
--- Persistence (Survives Server Hops)
+-- Persistence
 -- =========================================================
 local function saveSettings()
     if typeof(writefile) ~= "function" then return end
@@ -135,6 +146,8 @@ local function saveSettings()
         AutoServerHop = Config.AutoServerHop,
         AutoRebirth = Config.AutoRebirth,
         AutoStats = Config.AutoStats,
+        AutoPresents = Config.AutoPresents,
+        ClassProfile = Config.ClassProfile,
         ActiveTab = UI.ActiveTab,
         SelectedBosses = SelectedBosses,
     }
@@ -161,6 +174,10 @@ local function loadSettings()
     if typeof(data.AutoServerHop) == "boolean" then Config.AutoServerHop = data.AutoServerHop end
     if typeof(data.AutoRebirth) == "boolean" then Config.AutoRebirth = data.AutoRebirth end
     if typeof(data.AutoStats) == "boolean" then Config.AutoStats = data.AutoStats end
+    if typeof(data.AutoPresents) == "boolean" then Config.AutoPresents = data.AutoPresents end
+    if data.ClassProfile == "Voidspeed" or data.ClassProfile == "Rose" then
+        Config.ClassProfile = data.ClassProfile
+    end
     if data.ActiveTab == "Earth" or data.ActiveTab == "Sky" then
         UI.ActiveTab = data.ActiveTab
     end
@@ -187,10 +204,17 @@ local function queueSelfForTeleport()
     end
 end
 
--- Load saved toggles & boss selections before building UI
 loadSettings()
 
--- Wired remotes from dump
+-- Wait for initial player data on fresh server load (max 15s)
+do
+    local deadline = os.clock() + 15
+    while LocalPlayer:GetAttribute("DataLoaded") ~= true and os.clock() < deadline do
+        task.wait(0.2)
+    end
+end
+
+-- Wired remotes from dumps
 local Net = ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Net")
 local Remotes = {
     Quest = Net:WaitForChild("RE/Quest"),
@@ -200,13 +224,26 @@ local Remotes = {
     UpgradeStat = Net:WaitForChild("RE/UpgradeAscendantStat"),
     Rebirth = Net:WaitForChild("RE/AscendantRebirth"),
 }
-local SpawnsFolder = workspace:WaitForChild("Spawns")
 
-local Skills = {
-    { Name = "RoseAttack1", ArgType = "dir" },
-    { Name = "RoseAttack2", ArgType = "pos" },
-    { Name = "RoseAttack3", ArgType = "dir" },
-    { Name = "RoseAttack5", ArgType = "pos" },
+-- Direct-remote class skill rotations (F prioritized first on Voidspeed; C skipped due to server lock)
+local ClassSkills = {
+    Voidspeed = {
+        AwakenRemoteArg = "VoidspeedAttack6",
+        Skills = {
+            { Name = "VoidspeedAttack3", ArgType = "line" }, -- F (highest dmg)
+            { Name = "VoidspeedAttack1", ArgType = "pos" },  -- E
+            { Name = "VoidspeedAttack2", ArgType = "pos" },  -- R
+        },
+    },
+    Rose = {
+        AwakenRemoteArg = "RoseAttack6",
+        Skills = {
+            { Name = "RoseAttack5", ArgType = "pos" },
+            { Name = "RoseAttack1", ArgType = "dir" },
+            { Name = "RoseAttack2", ArgType = "pos" },
+            { Name = "RoseAttack3", ArgType = "dir" },
+        },
+    },
 }
 
 local State = {
@@ -223,6 +260,7 @@ local State = {
     SkillIndex = 1,
     PunchLeft = true,
     VisitedJobs = { [game.JobId] = true },
+    OpenedPrompts = setmetatable({}, { __mode = "k" }),
     Connections = {},
     StatusText = Config.Enabled and "Loaded saved config — farming..." or "Idle — select bosses and toggle Farm ON",
 }
@@ -235,6 +273,10 @@ local function setStatus(text)
     if UI.StatusLabel then
         UI.StatusLabel.Text = text
     end
+end
+
+local function getSpawnsFolder()
+    return workspace:FindFirstChild("Spawns")
 end
 
 local function getCharacterParts()
@@ -315,7 +357,7 @@ end
 
 local function allocatePostRebirthStats()
     if not Config.AutoStats then return end
-    setStatus("Allocating post-rebirth stats (10k Form, 30k Def, rest Str)...")
+    setStatus("Allocating post-rebirth stats (10k Form, 100k Def, rest Str)...")
     Remotes.UpgradeStat:FireServer("Grace", Config.PostRebirthForm)
     task.wait(0.12)
     Remotes.UpgradeStat:FireServer("Presence", Config.PostRebirthDefense)
@@ -357,22 +399,31 @@ local function maintainStats()
     end
 end
 
+-- =========================================================
+-- Boss & Quest Logic
+-- =========================================================
 local function findBossForEntry(entry, hrp)
+    local spawns = getSpawnsFolder()
+    if not spawns then return nil end
+
     local closest = nil
     local closestDist = math.huge
 
     for _, spawnName in ipairs(entry.Spawns) do
-        local group = SpawnsFolder:FindFirstChild(spawnName)
+        local group = spawns:FindFirstChild(spawnName)
         if group then
             for _, obj in ipairs(group:GetChildren()) do
                 if isMobAlive(obj) then
-                    if not hrp then
-                        return obj
-                    end
-                    local dist = (obj.HumanoidRootPart.Position - hrp.Position).Magnitude
-                    if dist < closestDist then
-                        closestDist = dist
-                        closest = obj
+                    local mobHrp = obj:FindFirstChild("HumanoidRootPart")
+                    if mobHrp then
+                        if not hrp then
+                            return obj
+                        end
+                        local dist = (mobHrp.Position - hrp.Position).Magnitude
+                        if dist < closestDist then
+                            closestDist = dist
+                            closest = obj
+                        end
                     end
                 end
             end
@@ -436,14 +487,17 @@ local function acceptQuestForEntry(entry)
     task.wait(0.15)
 end
 
+-- =========================================================
+-- Awakening & Combat
+-- =========================================================
 local function isAwakened(char)
     if not char then return false end
     local formAttr = LocalPlayer:GetAttribute("Form")
     if typeof(formAttr) == "string" and #formAttr > 0 then
         return true
     end
-    return char:FindFirstChild("RoseHair") ~= nil
-        or char:FindFirstChild("FormParticle") ~= nil
+    return char:FindFirstChild("FormParticle") ~= nil
+        or char:FindFirstChild("RoseHair") ~= nil
 end
 
 local function ensureAwakened(char)
@@ -451,7 +505,11 @@ local function ensureAwakened(char)
     local now = os.clock()
     if now - State.LastAwakenAttempt < Config.AwakenRetryCooldown then return end
     State.LastAwakenAttempt = now
-    Remotes.Combat:FireServer(Config.AwakenSkill)
+
+    local profile = ClassSkills[Config.ClassProfile]
+    if profile and profile.AwakenRemoteArg then
+        Remotes.Combat:FireServer(profile.AwakenRemoteArg)
+    end
 end
 
 local function performAttack(hrp, target)
@@ -469,10 +527,18 @@ local function spamSkills(hrp, targetHrp)
     local targetPos = targetHrp.Position
     Remotes.MousePos:FireServer(targetPos)
 
-    local skill = Skills[State.SkillIndex]
-    State.SkillIndex = (State.SkillIndex % #Skills) + 1
+    local profile = ClassSkills[Config.ClassProfile]
+    if not (profile and profile.Skills and #profile.Skills > 0) then return end
 
-    if skill.ArgType == "dir" then
+    local skill = profile.Skills[State.SkillIndex]
+    State.SkillIndex = (State.SkillIndex % #profile.Skills) + 1
+
+    if skill.ArgType == "line" then
+        -- Two horizontal points at boss Y-level passing straight through target hitbox
+        local p1 = targetPos - Vector3.new(6, 0, 0)
+        local p2 = targetPos + Vector3.new(6, 0, 0)
+        Remotes.Combat:FireServer(skill.Name, p1, p2)
+    elseif skill.ArgType == "dir" then
         local delta = targetPos - hrp.Position
         local dir = delta.Magnitude > 0.001 and delta.Unit or Vector3.new(0, 1, 0)
         Remotes.Combat:FireServer(skill.Name, dir)
@@ -481,6 +547,122 @@ local function spamSkills(hrp, targetHrp)
     end
 end
 
+-- =========================================================
+-- Auto Presents (Runs after all selected bosses are cleared)
+-- =========================================================
+local function getPromptPosition(prompt)
+    local p = prompt.Parent
+    if not p then return nil end
+    if p:IsA("BasePart") then
+        return p.Position
+    elseif p:IsA("Attachment") then
+        return p.WorldPosition
+    elseif p:IsA("Model") then
+        if p.PrimaryPart then return p.PrimaryPart.Position end
+        local part = p:FindFirstChildWhichIsA("BasePart", true)
+        if part then return part.Position end
+    end
+    return nil
+end
+
+local function isLikelyPresentPrompt(prompt)
+    if not (prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt.Parent) then
+        return false
+    end
+    if State.OpenedPrompts[prompt] then
+        return false
+    end
+    -- Presents in AHD use a hold-duration ProximityPrompt
+    if prompt.HoldDuration <= 0 then
+        return false
+    end
+
+    -- Exclude NPCs, shops, spawns, and player characters
+    local staticHum = workspace:FindFirstChild("StaticHumanoids")
+    local shops = workspace:FindFirstChild("ClothingShops")
+    local spawns = getSpawnsFolder()
+    if (staticHum and prompt:IsDescendantOf(staticHum))
+        or (shops and prompt:IsDescendantOf(shops))
+        or (spawns and prompt:IsDescendantOf(spawns))
+    then
+        return false
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character and prompt:IsDescendantOf(plr.Character) then
+            return false
+        end
+    end
+
+    local textBlob = string.lower(
+        (prompt.ActionText or "") .. " " ..
+        (prompt.ObjectText or "") .. " " ..
+        prompt:GetFullName()
+    )
+    local excluded = { "quest", "shop", "blacksmith", "class", "jajanken", "cloth", "santa" }
+    for _, kw in ipairs(excluded) do
+        if string.find(textBlob, kw, 1, true) then
+            return false
+        end
+    end
+
+    return getPromptPosition(prompt) ~= nil
+end
+
+local function findPresentPrompts()
+    local list = {}
+    for _, desc in ipairs(workspace:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") and isLikelyPresentPrompt(desc) then
+            table.insert(list, desc)
+        end
+    end
+    return list
+end
+
+local function collectAllPresents()
+    if not Config.AutoPresents then return 0 end
+
+    local prompts = findPresentPrompts()
+    if #prompts == 0 then return 0 end
+
+    local opened = 0
+    for i, prompt in ipairs(prompts) do
+        if not (State.Running and Config.Enabled and not State.Hopping) then
+            break
+        end
+        if prompt.Parent and prompt.Enabled then
+            local pos = getPromptPosition(prompt)
+            local _, hrp = getCharacterParts()
+            if pos and hrp then
+                setStatus(string.format("Opening present %d/%d...", i, #prompts))
+
+                -- Teleport directly to the present and stabilize velocity
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+                task.wait(0.18)
+
+                if prompt.Parent and prompt.Enabled then
+                    if typeof(fireproximityprompt) == "function" then
+                        pcall(fireproximityprompt, prompt)
+                        task.wait(math.min(prompt.HoldDuration + 0.25, 2.0))
+                    else
+                        pcall(function() prompt:InputHoldBegin() end)
+                        task.wait(prompt.HoldDuration + 0.2)
+                        pcall(function() prompt:InputHoldEnd() end)
+                    end
+                    opened += 1
+                end
+                State.OpenedPrompts[prompt] = true
+            end
+        end
+    end
+
+    return opened
+end
+
+-- =========================================================
+-- Server Hop
+-- =========================================================
 local function serverHop()
     if State.Hopping then return end
     State.Hopping = true
@@ -633,15 +815,32 @@ local function buildUI()
     addCorner(header, 8)
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -72, 1, 0)
-    title.Position = UDim2.new(0, 12, 0, 0)
+    title.Size = UDim2.new(0, 130, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
     title.BackgroundTransparency = 1
     title.Text = "AHD Boss Farm"
     title.TextColor3 = Colors.Text
     title.Font = Enum.Font.GothamBold
-    title.TextSize = 14
+    title.TextSize = 13
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = header
+
+    local classBtn = Instance.new("TextButton")
+    classBtn.Size = UDim2.new(0, 118, 0, 22)
+    classBtn.Position = UDim2.new(1, -184, 0.5, -11)
+    classBtn.BackgroundColor3 = Colors.Row
+    classBtn.TextColor3 = Colors.Text
+    classBtn.Font = Enum.Font.GothamSemibold
+    classBtn.TextSize = 11
+    classBtn.Text = "Class: " .. Config.ClassProfile
+    classBtn.Parent = header
+    addCorner(classBtn, 4)
+    classBtn.MouseButton1Click:Connect(function()
+        Config.ClassProfile = (Config.ClassProfile == "Voidspeed") and "Rose" or "Voidspeed"
+        State.SkillIndex = 1
+        classBtn.Text = "Class: " .. Config.ClassProfile
+        saveSettings()
+    end)
 
     local minBtn = Instance.new("TextButton")
     minBtn.Size = UDim2.new(0, 26, 0, 22)
@@ -731,7 +930,7 @@ local function buildUI()
         return btn
     end
 
-    -- Toggle Row 1
+    -- Toggle Row 1: Farm / Awaken / AutoHop
     local toggleRow1 = Instance.new("Frame")
     toggleRow1.Size = UDim2.new(1, 0, 0, 26)
     toggleRow1.BackgroundTransparency = 1
@@ -757,18 +956,21 @@ local function buildUI()
         State.MissingSince = nil
     end)
 
-    -- Toggle Row 2
+    -- Toggle Row 2: Reb>430k / Stats / Presents
     local toggleRow2 = Instance.new("Frame")
     toggleRow2.Size = UDim2.new(1, 0, 0, 26)
     toggleRow2.Position = UDim2.new(0, 0, 0, 30)
     toggleRow2.BackgroundTransparency = 1
     toggleRow2.Parent = body
 
-    makeToggle(toggleRow2, "Rebirth >430k", 0, 0.50, Config.AutoRebirth, function(v)
+    makeToggle(toggleRow2, "Reb>430k", 0, 0.34, Config.AutoRebirth, function(v)
         Config.AutoRebirth = v
     end)
-    makeToggle(toggleRow2, "AutoStats", 0.50, 0.50, Config.AutoStats, function(v)
+    makeToggle(toggleRow2, "Stats", 0.34, 0.33, Config.AutoStats, function(v)
         Config.AutoStats = v
+    end)
+    makeToggle(toggleRow2, "Presents", 0.67, 0.33, Config.AutoPresents, function(v)
+        Config.AutoPresents = v
     end)
 
     -- Live Info Bar
@@ -1096,15 +1298,22 @@ task.spawn(function()
                 State.CurrentTarget = nil
                 State.CurrentEntry = nil
 
+                -- Collect any spawned presents after selected bosses are cleared
+                local opened = collectAllPresents()
+                if opened > 0 then
+                    State.MissingSince = nil
+                    return
+                end
+
                 if Config.AutoServerHop then
                     State.MissingSince = State.MissingSince or os.clock()
                     local remaining = math.max(0, math.ceil(Config.HopAfterMissingSeconds - (os.clock() - State.MissingSince)))
-                    setStatus(string.format("All selected bosses down — hopping in %ds", remaining))
+                    setStatus(string.format("Bosses & presents clear — hopping in %ds", remaining))
                     if os.clock() - State.MissingSince >= Config.HopAfterMissingSeconds then
                         serverHop()
                     end
                 else
-                    setStatus("Waiting for selected bosses to spawn...")
+                    setStatus("Waiting for selected bosses / presents...")
                 end
                 task.wait(0.35)
             end
@@ -1113,9 +1322,10 @@ task.spawn(function()
         if not ok then
             State.CurrentTarget = nil
             State.CurrentEntry = nil
+            local shortErr = tostring(err):gsub("\n", " ")
             warn("[AHD_Farm] Loop error recovered:", err)
-            setStatus("Recovered error — retrying...")
-            task.wait(0.5)
+            setStatus("Err: " .. shortErr)
+            task.wait(0.8)
         end
     end
 end)
@@ -1124,6 +1334,7 @@ _G.AHD_Farm = {
     Config = Config,
     SelectedBosses = SelectedBosses,
     Save = saveSettings,
+    CollectPresents = collectAllPresents,
     ServerHop = serverHop,
     Stop = function()
         saveSettings()
