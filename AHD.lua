@@ -37,6 +37,7 @@ local Config = {
     AutoServerHop = true,
     AutoRebirth = true,
     AutoStats = true,
+    AutoBuySpins = true,
 
     -- Class profile: "Voidspeed" or "Rose"
     ClassProfile = "Voidspeed",
@@ -56,7 +57,7 @@ local Config = {
     MinLevelAfterRebirth = 430000,
     RebirthCooldown = 4.0,
     PostRebirthForm = 10000,         -- Grace
-    PostRebirthDefense = 50000,     -- Presence
+    PostRebirthDefense = 100000,     -- Presence
     StrengthDumpInterval = 2.0,
 
     -- Server Hop
@@ -211,6 +212,7 @@ local Remotes = {
     Ascend = Net:WaitForChild("RE/Ascend"),
     UpgradeStat = Net:WaitForChild("RE/UpgradeAscendantStat"),
     Rebirth = Net:WaitForChild("RE/AscendantRebirth"),
+    PurchaseSpin = Net:WaitForChild("RE/PurchaseAscendantSpin"),
 }
 
 local ClassSkills = {
@@ -351,7 +353,18 @@ local function allocatePostRebirthStats()
     dumpAllStrength()
 end
 
--- Runs ONLY in the post-boss window (before server hop) so you never fight at 100 HP
+local function getSpinButtonText()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local lbl = pg
+        and pg:FindFirstChild("GameGui")
+        and pg.GameGui:FindFirstChild("MenuContainer")
+        and pg.GameGui.MenuContainer:FindFirstChild("ClassMenu")
+        and pg.GameGui.MenuContainer.ClassMenu:FindFirstChild("SpinButtons")
+        and pg.GameGui.MenuContainer.ClassMenu.SpinButtons:FindFirstChild("SpinButton")
+        and pg.GameGui.MenuContainer.ClassMenu.SpinButtons.SpinButton:FindFirstChild("GradientButtonLabel")
+    return lbl and lbl.Text or nil
+end
+
 local function runPostBossRebirthWindow()
     if not Config.AutoRebirth then return false end
     local now = os.clock()
@@ -365,13 +378,31 @@ local function runPostBossRebirthWindow()
     end
 
     State.LastRebirthAttempt = now
+
+    if Config.AutoBuySpins then
+        ensureRealm("Sky")
+        task.wait(0.25)
+
+        local beforeText = getSpinButtonText()
+        Remotes.PurchaseSpin:FireServer(true)
+
+        local deadline = os.clock() + 2.5
+        while os.clock() < deadline do
+            local afterText = getSpinButtonText()
+            if beforeText and afterText and afterText ~= beforeText then
+                break
+            end
+            task.wait(0.1)
+        end
+        task.wait(0.25)
+    end
+
     setStatus(string.format("Post-boss rebirth (Lvl %d -> %d)...", curLvl, curLvl - reqLvl))
     Remotes.Rebirth:FireServer()
     task.wait(0.7)
     allocatePostRebirthStats()
     task.wait(0.25)
 
-    -- If NOT server hopping, reset once so we respawn at 100% MaxHealth before next boss spawns
     if not Config.AutoServerHop then
         local _, _, hum = getCharacterParts()
         if hum and hum.Health < hum.MaxHealth * 0.6 then
